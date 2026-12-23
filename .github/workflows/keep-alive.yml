@@ -1,29 +1,76 @@
 name: keep-alive
 
 # Mantiene despierta la base de Supabase (plan gratuito) para que NO se pause por
-# inactividad y la app no se le caiga a Macarena.
-# Llama a la función public.ping(), que hace una ESCRITURA real en la base
-# (actividad inequívoca). El ping de solo-lectura anterior no bastaba: chocaba con
-# permisos (42501) y Supabase no lo contaba como actividad.
-# Corre cada 2 días y también se puede lanzar a mano desde la pestaña Actions.
+# inactividad y la app no se le caiga a Macarena. Dos mecanismos combinados:
+#
+#  1) PING a Supabase (todos los días): hace una ESCRITURA real en la base vía la
+#     función public.ping(). Supabase pausa un proyecto gratuito tras ~7 días sin
+#     actividad; con un ping diario eso no ocurre nunca.
+#
+#  2) LATIDO del repo (cada ~3 semanas): deja un commit automático en el repo.
+#     GitHub apaga los cron programados cuando el repositorio pasa 60 días sin
+#     actividad (estado "disabled_inactivity") — eso fue lo que mató al anti-pausa
+#     anterior. Con un commit periódico, el cron nunca se desactiva solo.
+#
+# También se puede lanzar a mano desde la pestaña Actions -> keep-alive -> Run workflow.
 
 on:
   schedule:
-    - cron: '0 12 */2 * *'   # cada 2 días, 12:00 UTC (margen: la pausa es a los 7 días)
+    - cron: '17 11 * * *'    # todos los días 11:17 UTC (~08:17 Chile). Minuto "raro" = menos congestión.
   workflow_dispatch: {}
+
+permissions:
+  contents: write            # necesario para el commit de "latido"
 
 jobs:
   ping:
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Ping Supabase — escritura real vía RPC public.ping()
         run: |
           URL="https://ypsjydadpejmoyqkeaos.supabase.co/rest/v1/rpc/ping"
+          # Clave anon (publishable) — es pública por diseño, va en el frontend. Protegida por RLS.
           KEY="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inlwc2p5ZGFkcGVqbW95cWtlYW9zIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODM2NzI0OTgsImV4cCI6MjA5OTI0ODQ5OH0.J5NR5S2_5j-toJMCwL5P7ZaL2UMQHGGT_0vr1CyWRkw"
-          resp=$(curl -sS -X POST "$URL" \
-            -H "apikey: $KEY" -H "Authorization: Bearer $KEY" \
-            -H "Content-Type: application/json" -d '{}')
-          echo "Respuesta de ping(): $resp"
-          # La función devuelve un timestamp entre comillas, p.ej. "2026-08-27T15:00:51...".
-          echo "$resp" | grep -qE '^"20[0-9][0-9]-' || { echo "ping() no devolvió timestamp — revisar"; exit 1; }
-          echo "OK: la base recibió una escritura y sigue viva."
+          ok=0
+          for i in 1 2 3; do
+            code=$(curl -sS -o /tmp/resp.txt -w "%{http_code}" -X POST "$URL" \
+              -H "apikey: $KEY" -H "Authorization: Bearer $KEY" \
+              -H "Content-Type: application/json" -d '{}' || echo "000")
+            body="$(cat /tmp/resp.txt 2>/dev/null)"
+            echo "Intento $i -> HTTP $code | $body"
+            if [ "$code" = "200" ] && echo "$body" | grep -qE '^"20[0-9][0-9]-'; then
+              ok=1; break
+            fi
+            sleep 20
+          done
+          if [ "$ok" = "1" ]; then
+            echo "OK: la base recibió una escritura y sigue viva."
+          else
+            echo "::error::El ping a Supabase falló 3 veces (HTTP $code). La base puede estar PAUSADA — reactivar en el panel de Supabase."
+            exit 1
+          fi
+
+      - name: Latido del repo (evita que GitHub apague el cron a los 60 días)
+        if: always()
+        run: |
+          f=".github/keepalive.txt"
+          now=$(date -u +%s)
+          prev=0
+          if [ -f "$f" ]; then prev=$(head -1 "$f" | tr -dc '0-9'); fi
+          [ -z "$prev" ] && prev=0
+          # Commitear solo si pasaron >21 días (1814400 s) desde el último latido,
+          # para no llenar el historial. 21 < 60, así que siempre hay margen de sobra.
+          if [ $((now - prev)) -gt 1814400 ]; then
+            printf '%s\n# %s\n' "$now" "$(date -u +%FT%TZ)" > "$f"
+            git config user.name "keep-alive bot"
+            git config user.email "keep-alive-bot@users.noreply.github.com"
+            git add "$f"
+            git commit -m "chore: latido keep-alive $(date -u +%F)" || exit 0
+            git push || { git pull --rebase --autostash && git push; }
+            echo "Latido commiteado (repo marcado como activo)."
+          else
+            echo "Latido reciente (hace $(( (now - prev) / 86400 )) días) — no hace falta commitear."
+          fi
